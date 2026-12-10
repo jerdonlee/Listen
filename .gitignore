@@ -1,0 +1,11 @@
+/.gradle/
+/.idea/
+/local.properties
+/app/build/
+/build/
+/Application/
+/.local/
+*.jks
+*.keystore
+*.p12
+*.dpapi

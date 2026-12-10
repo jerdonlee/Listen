@@ -1,0 +1,7 @@
+<resources>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="playback_volume">Volume %1$d%%</string>
+    <string name="installed_version">Installed version %1$s</string>
+    <string name="update_detail">%1$s\n%2$s</string>
+</resources>
