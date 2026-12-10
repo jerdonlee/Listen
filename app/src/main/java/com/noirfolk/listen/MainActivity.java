@@ -22,6 +22,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -38,6 +39,7 @@ import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -125,7 +127,11 @@ public final class MainActivity extends Activity {
         refreshLibrary();
         refreshPermissions();
         updateSettings();
-        if (!ready() && !RecordingService.preferences(this).getBoolean("setup_dismissed", false)
+        startIncomingRecording();
+        if (ready() && RecordingService.automaticRequested(this)) {
+            command(RecordingService.ENABLE, null);
+        }
+        if (!setupComplete() && !RecordingService.preferences(this).getBoolean("setup_dismissed", false)
                 && permissionDialog == null && !Intent.ACTION_SEND.equals(getIntent().getAction())) {
             showPermissions();
         }
@@ -230,14 +236,25 @@ public final class MainActivity extends Activity {
         return RecordingService.microphoneAvailable(this) && RecordingService.controlsAvailable(this);
     }
 
+    private boolean setupComplete() {
+        return ready() && IncomingCalls.permissionGranted(this)
+                && IncomingCalls.promptsAvailable(this) && batteryOptimizationOff();
+    }
+
     private void confirmAuto() {
         if (!ready()) {
             showPermissions();
             return;
         }
+        String message = "Listen uses the microphone when Android signals a call. "
+                + "Android may require you to open Listen during the call. "
+                + "Tell everyone on the call before recording.";
+        if (!batteryOptimizationOff()) {
+            message += "\n\nAllow background battery use in Recording setup to help Listen keep detecting calls.";
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Enable automatic recording?")
-                .setMessage("Listen uses the microphone when Android signals a call. Both voices may be audible on speakerphone if Android allows microphone access. Tell everyone on the call before recording.")
+                .setMessage(message)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Enable", (dialog, which) -> command(RecordingService.ENABLE, null))
                 .show();
@@ -253,18 +270,36 @@ public final class MainActivity extends Activity {
                 guess, "Start", label -> command(RecordingService.START, label));
     }
 
+    private void startIncomingRecording() {
+        Intent request = getIntent();
+        if (!IncomingCalls.RECORD.equals(request.getAction())) return;
+        String session = request.getStringExtra(IncomingCalls.SESSION);
+        request.setAction(null).removeExtra(IncomingCalls.SESSION);
+        if (!IncomingCalls.isActive(this, session)) {
+            toast("This incoming call is no longer active.");
+            return;
+        }
+        command(RecordingService.START_INCOMING, null, session);
+    }
+
     private void command(String action, CallNames.Label label) {
+        command(action, label, null);
+    }
+
+    private void command(String action, CallNames.Label label, String session) {
         Intent intent = new Intent(this, RecordingService.class).setAction(action);
         if (label != null) intent.putExtra("app", label.app()).putExtra("caller", label.caller());
+        if (session != null) intent.putExtra(IncomingCalls.SESSION, session);
         try {
-            if (RecordingService.ENABLE.equals(action) || RecordingService.START.equals(action)) {
+            if (RecordingService.ENABLE.equals(action) || RecordingService.START.equals(action)
+                    || RecordingService.START_INCOMING.equals(action)) {
                 if (!ready()) {
                     showPermissions();
                     return;
                 }
                 pausePlayback();
-                startForegroundService(intent);
-            } else startService(intent);
+            }
+            startService(intent);
         } catch (IllegalStateException | SecurityException error) {
             toast("Android could not start the recorder.");
         }
@@ -347,9 +382,11 @@ public final class MainActivity extends Activity {
         if (permissionDialog != null) return;
         permissionRows = column();
         permissionRows.setPadding(dp(20), dp(8), dp(20), dp(4));
+        ScrollView permissionScroll = new ScrollView(this);
+        permissionScroll.addView(permissionRows);
         permissionDialog = new AlertDialog.Builder(this)
                 .setTitle("Recording setup")
-                .setView(permissionRows)
+                .setView(permissionScroll)
                 .setCancelable(false)
                 .setNegativeButton("Close", (dialog, which) -> RecordingService.preferences(this)
                         .edit().putBoolean("setup_dismissed", true).apply())
@@ -364,17 +401,23 @@ public final class MainActivity extends Activity {
 
     private void refreshPermissions() {
         if (permissionDialog == null) return;
-        if (ready() && permissionRows.getTag() == Boolean.FALSE) permissionDialog.dismiss();
+        if (setupComplete() && permissionRows.getTag() == Boolean.FALSE) permissionDialog.dismiss();
         else populatePermissions();
     }
 
     private void populatePermissions() {
         permissionRows.removeAllViews();
-        permissionRows.setTag(ready());
+        permissionRows.setTag(setupComplete());
         permissionRow("Microphone", "Records audio from this device’s microphone.",
                 RecordingService.microphoneAvailable(this), this::requestMicrophone);
-        permissionRow("Notifications", "Shows when Listen is armed or recording, with recording controls.",
-                RecordingService.controlsAvailable(this), this::requestNotifications);
+        permissionRow("Notifications", "Shows Record call after you answer and controls during recording.",
+                RecordingService.controlsAvailable(this) && IncomingCalls.promptsAvailable(this),
+                this::requestNotifications);
+        permissionRow("Phone state", "Detects incoming cellular calls for the Record call button.",
+                IncomingCalls.permissionGranted(this), this::requestPhoneState);
+        permissionRow("Ignore battery optimization",
+                "Allow background battery use to help Listen keep detecting calls.",
+                batteryOptimizationOff(), this::requestBatteryExemption);
         permissionRow("Call labels · optional",
                 "Uses call notifications from supported apps to name your recordings.",
                 CallNames.enabled(this), this::requestCallLabels);
@@ -395,6 +438,11 @@ public final class MainActivity extends Activity {
                 new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
     }
 
+    private void requestPhoneState() {
+        requestPermission(Manifest.permission.READ_PHONE_STATE, 24,
+                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+    }
+
     private void requestNotifications() {
         Intent appSettings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
@@ -402,9 +450,10 @@ public final class MainActivity extends Activity {
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermission(Manifest.permission.POST_NOTIFICATIONS, 22, appSettings);
         } else if (getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()) {
+            String channel = RecordingService.controlsAvailable(this) ? IncomingCalls.CHANNEL : RecordingService.ACTIVE;
             openSettings(new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
-                    .putExtra(Settings.EXTRA_CHANNEL_ID, RecordingService.ACTIVE));
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, channel));
         } else openSettings(appSettings);
     }
 
@@ -428,6 +477,19 @@ public final class MainActivity extends Activity {
         openSettings(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
                 .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
                         new ComponentName(this, CallNames.class).flattenToString()));
+    }
+
+    private boolean batteryOptimizationOff() {
+        return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void requestBatteryExemption() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException | SecurityException error) {
+            openSettings(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        }
     }
 
     private void openSettings(Intent intent) {

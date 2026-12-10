@@ -32,14 +32,14 @@ import java.util.Set;
 public final class RecordingService extends Service {
     static final String ENABLE = "listen.ENABLE";
     static final String START = "listen.START";
+    static final String START_INCOMING = "listen.START_INCOMING";
     static final String TOGGLE_PAUSE = "listen.TOGGLE_PAUSE";
     static final String STOP = "listen.STOP";
     static final String DISABLE = "listen.DISABLE";
     static final String ACTIVE = "recording";
-    static final String RESULTS = "results";
-    static final int REMINDER_ID = 3;
     private static final int ONGOING_ID = 1;
-    private static final int RESULT_ID = 2;
+    private static final String AUTOMATIC = "automatic_recording";
+    private static final String LEGACY_AUTOMATIC = "remind_after_restart";
 
     record State(boolean automatic, boolean recording, boolean paused, boolean saving, String detail, String issue) { }
     static State state = new State(false, false, false, false, "", "");
@@ -51,6 +51,7 @@ public final class RecordingService extends Service {
         final CallNames.Label label;
         final boolean callBound;
         final int mode;
+        final String incomingSession;
         Uri uri;
         boolean paused;
         boolean blocked;
@@ -58,12 +59,13 @@ public final class RecordingService extends Service {
         final boolean labelFromCall;
         CallNames.Label detected;
 
-        Capture(Context context, CallNames.Label label, int mode, boolean labelFromCall) {
+        Capture(Context context, CallNames.Label label, int mode, boolean labelFromCall, String incomingSession) {
             recorder = new MediaRecorder(context);
             date = LocalDate.now();
             this.label = label;
             callBound = CallNames.isCall(mode);
             this.mode = mode;
+            this.incomingSession = incomingSession;
             this.labelFromCall = labelFromCall;
             detected = label;
         }
@@ -90,7 +92,7 @@ public final class RecordingService extends Service {
     private final Runnable confirmCallEnded = () -> {
         if (!CallNames.isCall(audio.getMode())) {
             handledCall = false;
-            if (capture != null && capture.callBound) {
+            if (capture != null && capture.callBound && !IncomingCalls.isActive(this, capture.incomingSession)) {
                 finishCapture();
                 showState();
                 stopIfIdle();
@@ -99,7 +101,7 @@ public final class RecordingService extends Service {
     };
     private final BroadcastReceiver notificationChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (foreground && !controlsAvailable(context)) {
+            if (!controlsAvailable(context)) {
                 automatic = false;
                 finishCapture();
                 issue = "Recording stopped because recorder notifications are off.";
@@ -113,12 +115,17 @@ public final class RecordingService extends Service {
         return context.getSharedPreferences("listen", MODE_PRIVATE);
     }
 
+    static boolean automaticRequested(Context context) {
+        SharedPreferences prefs = preferences(context);
+        return prefs.getBoolean(AUTOMATIC, prefs.getBoolean(LEGACY_AUTOMATIC, false));
+    }
+
     static void createChannels(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(ACTIVE, "Recording controls",
                 NotificationManager.IMPORTANCE_LOW));
-        manager.createNotificationChannel(new NotificationChannel(RESULTS, "Recording updates",
-                NotificationManager.IMPORTANCE_DEFAULT));
+        manager.deleteNotificationChannel("results");
+        IncomingCalls.createChannel(context);
     }
 
     static boolean microphoneAvailable(Context context) {
@@ -145,6 +152,8 @@ public final class RecordingService extends Service {
         notifications = getSystemService(NotificationManager.class);
         files = new Recordings(this);
         createChannels(this);
+        IncomingCalls.onCallEnded = this::onIncomingCallEnded;
+        audio.addOnModeChangedListener(getMainExecutor(), modeListener);
         IntentFilter filter = new IntentFilter(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED);
         filter.addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED);
         registerReceiver(notificationChanges, filter);
@@ -152,62 +161,58 @@ public final class RecordingService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         boolean restarting = intent == null;
-        if (restarting && !preferences(this).getBoolean("remind_after_restart", false)) {
+        if (restarting && !automaticRequested(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
         String command = restarting ? ENABLE : intent.getAction();
-        boolean starting = ENABLE.equals(command) || START.equals(command);
-        if (!foreground && !starting) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        if (!foreground) {
-            if (!microphoneAvailable(this) || !controlsAvailable(this)) {
-                issue = "Enable microphone and recorder notifications in Setup.";
-                showState();
-                stopSelf();
-                return START_NOT_STICKY;
-            }
-            try {
-                startForeground(ONGOING_ID, notification("Starting Listen…", ""),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-            } catch (IllegalStateException | SecurityException error) {
-                issue = "Open Listen to start microphone capture.";
-                showState();
-                stopSelf();
-                return START_NOT_STICKY;
-            }
-            foreground = true;
-            audio.addOnModeChangedListener(getMainExecutor(), modeListener);
-            notifications.cancel(REMINDER_ID);
-        }
 
         if (ENABLE.equals(command)) {
-            automatic = true;
-            issue = "";
-            preferences(this).edit().putBoolean("remind_after_restart", true).apply();
-            if (restarting) handledCall = CallNames.isCall(audio.getMode());
-            onModeChanged(audio.getMode());
-        } else if (START.equals(command) && capture == null) {
-            int mode = audio.getMode();
-            String app = intent.getStringExtra("app");
-            boolean inferLabel = app == null;
-            CallNames.Label label = inferLabel ? CallNames.current(this, mode)
-                    : new CallNames.Label(app, intent.getStringExtra("caller"));
-            if (CallNames.isCall(mode)) handledCall = true;
-            startCapture(label, mode, inferLabel);
+            if (!microphoneAvailable(this) || !controlsAvailable(this)) {
+                automatic = false;
+                issue = "Enable microphone and recorder notifications in Setup.";
+            } else {
+                automatic = true;
+                preferences(this).edit().putBoolean(AUTOMATIC, true).remove(LEGACY_AUTOMATIC).apply();
+                if (restarting) handledCall = CallNames.isCall(audio.getMode());
+                onModeChanged(audio.getMode());
+            }
+        } else if ((START.equals(command) || START_INCOMING.equals(command)) && capture == null) {
+            startRequestedCapture(intent);
         } else if (TOGGLE_PAUSE.equals(command) && capture != null) {
             togglePause();
         } else if (STOP.equals(command)) {
             finishCapture();
         } else if (DISABLE.equals(command)) {
             automatic = false;
-            preferences(this).edit().putBoolean("remind_after_restart", false).apply();
+            preferences(this).edit().putBoolean(AUTOMATIC, false).remove(LEGACY_AUTOMATIC).apply();
+            issue = "";
         }
         showState();
         stopIfIdle();
         return automatic ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private void startRequestedCapture(Intent intent) {
+        boolean incoming = START_INCOMING.equals(intent.getAction());
+        String session = incoming ? intent.getStringExtra(IncomingCalls.SESSION) : null;
+        if (incoming && !IncomingCalls.isActive(this, session)) {
+            issue = "This incoming call is no longer active.";
+            return;
+        }
+        int mode = incoming ? AudioManager.MODE_IN_CALL : audio.getMode();
+        String app = intent.getStringExtra("app");
+        boolean inferLabel = app == null;
+        CallNames.Label label = inferLabel ? CallNames.current(this, mode)
+                : new CallNames.Label(app, intent.getStringExtra("caller"));
+        if (startCapture(label, mode, inferLabel, session) && CallNames.isCall(mode)) handledCall = true;
+    }
+
+    private void onIncomingCallEnded() {
+        if (capture == null || capture.mode != AudioManager.MODE_IN_CALL) return;
+        finishCapture();
+        showState();
+        stopIfIdle();
     }
 
     private void onModeChanged(int mode) {
@@ -217,19 +222,34 @@ public final class RecordingService extends Service {
             return;
         }
         if (automatic && capture == null && !handledCall) {
-            handledCall = true;
-            startCapture(CallNames.current(this, mode), mode, true);
+            handledCall = startCapture(CallNames.current(this, mode), mode, true, null);
             showState();
         }
     }
 
-    private void startCapture(CallNames.Label label, int mode, boolean labelFromCall) {
+    private boolean startCapture(CallNames.Label label, int mode, boolean labelFromCall, String incomingSession) {
         issue = "";
         if (!controlsAvailable(this) || !microphoneAvailable(this)) {
             issue = "Enable microphone and recorder notifications in Setup.";
-            return;
+            return false;
         }
-        Capture next = new Capture(this, label, mode, labelFromCall && CallNames.isCall(mode));
+        try {
+            startForeground(ONGOING_ID, notification("Starting recording…", ""),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            foreground = true;
+        } catch (IllegalStateException | SecurityException error) {
+            issue = "Android blocked microphone access in the background. Open Listen during the call to record.";
+            Log.i("Listen", "Cannot promote the idle recorder", error);
+            return false;
+        }
+        Capture next;
+        try {
+            next = new Capture(this, label, mode, labelFromCall && CallNames.isCall(mode), incomingSession);
+        } catch (RuntimeException error) {
+            Log.w("Listen", "Could not create microphone recorder", error);
+            issue = "Could not create the microphone recorder.";
+            return false;
+        }
         try {
             next.uri = files.begin(next.date, label);
             MediaRecorder recorder = next.recorder;
@@ -245,7 +265,7 @@ public final class RecordingService extends Service {
                 recorder.setOnErrorListener((source, what, extra) -> {
                     if (capture == next) {
                         finishCapture();
-                        report("Microphone capture ended early.");
+                        issue = "Microphone capture ended early.";
                         showState();
                         stopIfIdle();
                     }
@@ -259,13 +279,16 @@ public final class RecordingService extends Service {
                 recorder.start();
                 capture = next;
             }
+            if (mode == AudioManager.MODE_IN_CALL) IncomingCalls.dismiss(this);
             main.postDelayed(checkSilence, 800);
+            return true;
         } catch (IOException | RuntimeException error) {
             if (capture == next) capture = null;
-            next.recorder.release();
+            releaseRecorder(next.recorder);
             discard(next.uri);
             Log.w("Listen", "Could not start microphone capture", error);
-            report("Could not start microphone capture. Android or another app may be using the mic.");
+            issue = "Could not start microphone capture. Android or another app may be using the mic.";
+            return false;
         }
     }
 
@@ -295,7 +318,7 @@ public final class RecordingService extends Service {
                 main.postDelayed(checkSilence, 500);
             }
         } catch (RuntimeException error) {
-            report("Could not change the recording state.");
+            issue = "Could not change the recording state.";
         }
     }
 
@@ -312,12 +335,12 @@ public final class RecordingService extends Service {
         } catch (RuntimeException error) {
             Log.w("Listen", "Could not finalize microphone capture", error);
         } finally {
-            ending.recorder.release();
+            releaseRecorder(ending.recorder);
         }
         if (!stopped || (ending.blocked && !ending.receivedMic)) {
             discard(ending.uri);
-            report(stopped ? "Android muted the microphone during this call. Nothing was saved."
-                    : "The recording was too short or interrupted. Nothing was saved.");
+            issue = stopped ? "Android muted the microphone during this call. Nothing was saved."
+                    : "The recording was too short or interrupted. Nothing was saved.";
             return;
         }
 
@@ -338,7 +361,7 @@ public final class RecordingService extends Service {
                     return;
                 }
                 pendingSaves--;
-                if (failure != null) report(failure);
+                if (failure != null) issue = failure;
                 showState();
                 stopIfIdle();
             });
@@ -364,6 +387,14 @@ public final class RecordingService extends Service {
         }
     }
 
+    private void releaseRecorder(MediaRecorder recorder) {
+        try {
+            recorder.release();
+        } catch (RuntimeException error) {
+            Log.w("Listen", "Could not release the microphone recorder", error);
+        }
+    }
+
     private void showState() {
         String title = "";
         String detail = "";
@@ -381,7 +412,13 @@ public final class RecordingService extends Service {
         }
         state = new State(automatic, capture != null, capture != null && capture.paused, pendingSaves > 0,
                 title + (detail.isEmpty() ? "" : "\n" + detail), issue);
-        if (foreground) notifications.notify(ONGOING_ID, notification(title, detail));
+        if (foreground) {
+            if (capture != null) notifications.notify(ONGOING_ID, notification(title, detail));
+            else {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                foreground = false;
+            }
+        }
         notifyObservers();
     }
 
@@ -397,47 +434,24 @@ public final class RecordingService extends Service {
                 .setContentIntent(openApp(this))
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true);
         if (capture != null) {
             action(builder, capture.paused ? "Resume" : "Pause", TOGGLE_PAUSE, 11);
             action(builder, "Stop", STOP, 12);
-        } else if (automatic) {
-            action(builder, "Start", START, 10);
-            action(builder, "Turn off", DISABLE, 13);
         }
         return builder.build();
     }
 
     private void action(Notification.Builder builder, String label, String command, int request) {
         Intent intent = new Intent(this, RecordingService.class).setAction(command);
-        PendingIntent pending = START.equals(command)
-                ? PendingIntent.getForegroundService(this, request, intent, PendingIntent.FLAG_IMMUTABLE)
-                : PendingIntent.getService(this, request, intent, PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent pending = PendingIntent.getService(this, request, intent, PendingIntent.FLAG_IMMUTABLE);
         builder.addAction(new Notification.Action.Builder(null, label, pending).build());
-    }
-
-    private void report(String problem) {
-        issue = problem;
-        if (notifications.areNotificationsEnabled()) {
-            notifications.notify(RESULT_ID, new Notification.Builder(this, RESULTS)
-                    .setSmallIcon(R.drawable.ic_record_status)
-                    .setContentTitle("Listen recording update")
-                    .setContentText(problem)
-                    .setStyle(new Notification.BigTextStyle().bigText(problem))
-                    .setContentIntent(openApp(this))
-                    .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setAutoCancel(true)
-                    .build());
-        }
     }
 
     private void stopIfIdle() {
         if (automatic || capture != null || pendingSaves != 0) return;
-        if (foreground) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            foreground = false;
-        }
         stopSelf();
     }
 
@@ -445,6 +459,7 @@ public final class RecordingService extends Service {
 
     @Override public void onDestroy() {
         destroyed = true;
+        IncomingCalls.onCallEnded = null;
         audio.removeOnModeChangedListener(modeListener);
         unregisterReceiver(notificationChanges);
         main.removeCallbacks(confirmCallEnded);

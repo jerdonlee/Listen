@@ -1,8 +1,8 @@
 # Listen
 
-Listen is a compact Android recorder and library for Android 12 and later. It can start microphone recording when Android detects an active call, with pause, resume, and stop controls in the notification. Recordings live in `Recordings/Listen/YYYY/MM/DD/App/Caller.m4a`. The library supports playback volume, renaming, import, and Android sharing.
+Listen is a compact Android recorder and library for Android 12 and later. For incoming cellular calls, enable **Phone state** in Recording setup. Answer the call and tap **Record call** in Listen's notification. That tap opens Listen and starts the microphone recorder. The recording notification offers pause, resume, and stop. Listen stops recording and clears the call notification when the call ends. Recordings live in `Recordings/Listen/YYYY/MM/DD/App/Caller.m4a`. The library supports playback volume, renaming, import, and Android sharing.
 
-Android reserves direct call audio for privileged system apps. Listen uses the microphone, and both voices may be audible on speakerphone when Android allows microphone access. Recordings from a device’s built-in call recorder can also be imported.
+Android reserves direct call audio for privileged system apps. Listen uses the microphone, and both voices may be audible on speakerphone when Android allows microphone access. Optional automatic recording attempts microphone capture on detected calls. Battery optimization settings can help keep call detection running. Recordings from a device’s built-in call recorder can also be imported.
 
 ## Install and update
 
